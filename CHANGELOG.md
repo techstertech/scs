@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.1 - 2026-12-05
+
+- fix(indexing): resolve planned `INHERITS` and `IMPLEMENTS` edges across all
+  parsed files before receiver-member lookups and skip unpersisted or superseded
+  node IDs in pre-commit graph lookups (`_base_type_ids`, `_reexports_for_file`,
+  `_node_qname`, and `resolve`) so `tsg::Store::get_edges` never rejects
+  unpersisted nodes during structural planning
+- test(indexing): align `FakeGraph` and property-test graph doubles with
+  `NativeGraph` by rejecting unknown node IDs in `get_edges_sync`, and add
+  fresh and incremental receiver-inheritance regression tests
+
 ## 0.8.0 - 2026-11-26
 
 - feat(cli): add `scs upgrade` (`--check`, `--version`, `--force`) for
