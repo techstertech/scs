@@ -102,10 +102,19 @@ class Graph:
         return len(edges)
 
     def get_edges_sync(self, node_id, *, direction="both"):
+        if node_id not in self.nodes:
+            raise RuntimeError(
+                f"storage error: invalid input: unknown node ID: {node_id}"
+            )
         return [
             Edge.model_validate({"id": "fake", **edge})
             for edge in self.edges
-            if direction == "incoming" and edge["target_id"] == node_id
+            if (
+                direction == "both"
+                and node_id in {edge["source_id"], edge["target_id"]}
+            )
+            or (direction == "incoming" and edge["target_id"] == node_id)
+            or (direction == "outgoing" and edge["source_id"] == node_id)
         ]
 
     def batch_upsert_embeddings_sync(self, values):

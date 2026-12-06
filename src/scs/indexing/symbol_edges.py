@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass
 import json
 import posixpath
 import re
@@ -435,6 +436,19 @@ def _resolve_python_module_node(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedFileContext:
+    """Resolved imports and partitioned pending edges for one parsed file."""
+
+    rel_path: str
+    file_qname: str | None
+    local_qnames: Mapping[str, str]
+    local_bindings: dict[str, str]
+    namespace_imports: dict[str, str]
+    heritage_edges: list[ParsedEdge]
+    remaining_edges: list[ParsedEdge]
+
+
 class _ExportResolver:
     """Resolve file symbols and barrel re-exports without recursive closure cycles."""
 
@@ -450,6 +464,8 @@ class _ExportResolver:
         file_descriptors_by_path: Mapping[str, Mapping[str, object]],
         planned_reexports_by_file_id: Mapping[str, list[tuple[str, dict[str, object]]]],
         resolve: Callable[[str], str | None],
+        planned_node_ids: AbstractSet[str] = frozenset(),
+        replaced_ids: AbstractSet[str] = frozenset(),
     ) -> None:
         self._graph: SymbolEdgeGraph = graph
         self._repo_path: str = repo_path
@@ -477,6 +493,22 @@ class _ExportResolver:
         self._node_qname_cache: dict[str, str | None] = {}
         self._member_lookup_cache: dict[tuple[str, str], str | None] = {}
         self._base_types_cache: dict[str, list[str]] = {}
+        self._planned_node_ids: frozenset[str] = frozenset(planned_node_ids) | frozenset(
+            self._id_to_qname
+        )
+        self._replaced_ids: frozenset[str] = frozenset(replaced_ids)
+        self._removed_ids: frozenset[str] = self._replaced_ids - self._planned_node_ids
+        self._planned_base_types: dict[str, list[str]] = {}
+
+    def register_planned_base_type(self, subtype_id: str, base_type_id: str) -> None:
+        """Record a planned heritage edge so member lookups resolve pre-commit."""
+
+        if not subtype_id or not base_type_id or subtype_id == base_type_id:
+            return
+        bases = self._planned_base_types.setdefault(subtype_id, [])
+        if base_type_id not in bases:
+            bases.append(base_type_id)
+        self._base_types_cache.pop(subtype_id, None)
 
     def file_symbols(self, file_id: str) -> dict[str, str]:
         if file_id in self._file_symbols_cache:
@@ -534,7 +566,11 @@ class _ExportResolver:
         if file_id in self._planned_reexports:
             return list(self._planned_reexports[file_id])
         rel = self._file_id_to_path.get(file_id)
-        if rel is not None and rel in self._parsed_by_path:
+        if (
+            (rel is not None and rel in self._parsed_by_path)
+            or file_id in self._planned_node_ids
+            or file_id in self._replaced_ids
+        ):
             return []
         if file_id not in self._file_edges_cache:
             self._file_edges_cache[file_id] = self._graph.get_edges_sync(
@@ -546,6 +582,7 @@ class _ExportResolver:
                 edge.relationship is RelationshipType.IMPORTS
                 and edge.metadata.get("is_reexport") is True
                 and edge.target_id != file_id
+                and edge.target_id not in self._removed_ids
             ):
                 out.append((edge.target_id, edge.metadata))
         return out
@@ -637,6 +674,8 @@ class _ExportResolver:
     def _node_qname(self, node_id: str) -> str | None:
         if node_id in self._id_to_qname:
             return self._id_to_qname[node_id]
+        if node_id in self._planned_node_ids or node_id in self._replaced_ids:
+            return None
         if node_id in self._node_qname_cache:
             return self._node_qname_cache[node_id]
         nodes = _fetch_nodes_for_ids(self._graph, [node_id])
@@ -651,6 +690,13 @@ class _ExportResolver:
     def _base_type_ids(self, type_node_id: str) -> list[str]:
         if type_node_id in self._base_types_cache:
             return self._base_types_cache[type_node_id]
+        if type_node_id in self._planned_node_ids:
+            bases = list(self._planned_base_types.get(type_node_id, ()))
+            self._base_types_cache[type_node_id] = bases
+            return bases
+        if type_node_id in self._replaced_ids:
+            self._base_types_cache[type_node_id] = []
+            return []
         edges = self._graph.get_edges_sync(type_node_id, direction="outgoing")
         bases = [
             edge.target_id
@@ -658,6 +704,7 @@ class _ExportResolver:
             if edge.relationship
             in (RelationshipType.INHERITS, RelationshipType.IMPLEMENTS)
             and edge.target_id != type_node_id
+            and edge.target_id not in self._removed_ids
         ]
         self._base_types_cache[type_node_id] = bases
         return bases
@@ -721,6 +768,29 @@ def _record_merged_edge(
         existing["metadata"] = merge_edge_metadata(prev_meta, clean_meta)
 
 
+def _resolve_direct_or_namespace_target(
+    edge: ParsedEdge,
+    *,
+    local_qnames: Mapping[str, str],
+    resolve: Callable[[str], str | None],
+    namespace_imports: Mapping[str, str],
+    export_resolver: _ExportResolver,
+) -> str | None:
+    target_name = edge.target_qualified_name
+    target = local_qnames.get(target_name) or resolve(target_name)
+    if target is not None:
+        return target
+
+    qualifier = edge.metadata.get("qualifier")
+    if isinstance(qualifier, str) and qualifier in namespace_imports:
+        sym_id, _ = export_resolver.resolve_exported_symbol(
+            namespace_imports[qualifier], target_name
+        )
+        return sym_id
+
+    return None
+
+
 def resolve_structural_edges(
     *,
     graph: SymbolEdgeGraph,
@@ -734,6 +804,8 @@ def resolve_structural_edges(
     lower_file_nodes_by_path: Mapping[str, str] | None,
     alias_configs: Sequence[TsConfigAliases],
     planned_file_nodes: Mapping[str, str] | None,
+    planned_node_ids: AbstractSet[str] | None = None,
+    replaced_ids: AbstractSet[str] | None = None,
     resolve_js_ts_target: Callable[..., str | None] = resolve_js_ts_import_target,
 ) -> list[dict[str, object]]:
     """Resolve intra-file, cross-file, named-import, and barrel re-export edges."""
@@ -791,9 +863,14 @@ def resolve_structural_edges(
         file_descriptors_by_path=file_descriptors_by_path,
         planned_reexports_by_file_id=planned_reexports_by_file_id,
         resolve=resolve,
+        planned_node_ids=planned_node_ids or frozenset(),
+        replaced_ids=replaced_ids or frozenset(),
     )
     merged_edges: dict[tuple[str, str, str], dict[str, object]] = {}
+    contexts: list[_PreparedFileContext] = []
 
+    # Pass 1: resolve IMPORTS edges across all files so named/default/namespace
+    # bindings are ready before resolving heritage and receiver-member calls.
     for item in parsed:
         rel_path = item.entry.rel_path
         local_qnames = file_qnames.get(rel_path, {})
@@ -813,13 +890,20 @@ def resolve_structural_edges(
             local_bindings.update(export_resolver.file_symbols(source_file_id))
         namespace_imports: dict[str, str] = {}
 
-        deferred_edges: list[ParsedEdge] = []
+        heritage_edges: list[ParsedEdge] = []
+        remaining_edges: list[ParsedEdge] = []
 
-        # Pass 1: resolve IMPORTS edges first so named/default/namespace bindings are
-        # ready before resolving CALLS, renders, extends, implements, and type refs.
         for edge in item.edges:
             if edge.relationship is not RelationshipType.IMPORTS:
-                deferred_edges.append(edge)
+                if edge.metadata.get("reference_kind") in DESCRIPTOR_REFERENCE_KINDS:
+                    continue
+                if edge.relationship in (
+                    RelationshipType.INHERITS,
+                    RelationshipType.IMPLEMENTS,
+                ):
+                    heritage_edges.append(edge)
+                else:
+                    remaining_edges.append(edge)
                 continue
 
             source = local_qnames.get(edge.source_qualified_name) or resolve(
@@ -1002,34 +1086,78 @@ def resolve_structural_edges(
                                         ref_meta,
                                     )
 
-        # Pass 2: resolve CONTAINS, CALLS, REFERENCES, INHERITS, IMPLEMENTS.
-        for edge in deferred_edges:
-            if edge.metadata.get("reference_kind") in DESCRIPTOR_REFERENCE_KINDS:
+        contexts.append(
+            _PreparedFileContext(
+                rel_path=rel_path,
+                file_qname=file_qname,
+                local_qnames=local_qnames,
+                local_bindings=local_bindings,
+                namespace_imports=namespace_imports,
+                heritage_edges=heritage_edges,
+                remaining_edges=remaining_edges,
+            )
+        )
+
+    # Pass 2: resolve INHERITS and IMPLEMENTS across all files so multi-file
+    # inheritance chains are registered before member lookups in Pass 3.
+    for ctx in contexts:
+        for edge in ctx.heritage_edges:
+            source = ctx.local_qnames.get(edge.source_qualified_name) or resolve(
+                edge.source_qualified_name
+            )
+            if not source:
                 continue
 
-            source = local_qnames.get(edge.source_qualified_name) or resolve(
+            target = _resolve_direct_or_namespace_target(
+                edge,
+                local_qnames=ctx.local_qnames,
+                resolve=resolve,
+                namespace_imports=ctx.namespace_imports,
+                export_resolver=export_resolver,
+            )
+            if target is None:
+                target = ctx.local_bindings.get(edge.target_qualified_name)
+
+            if target:
+                _record_merged_edge(
+                    merged_edges,
+                    source,
+                    target,
+                    edge.relationship.value,
+                    edge.weight,
+                    edge.metadata,
+                )
+                export_resolver.register_planned_base_type(source, target)
+
+    # Pass 3: resolve CONTAINS, CALLS, and REFERENCES.
+    for ctx in contexts:
+        for edge in ctx.remaining_edges:
+            source = ctx.local_qnames.get(edge.source_qualified_name) or resolve(
                 edge.source_qualified_name
             )
             if not source:
                 continue
 
             target_name = edge.target_qualified_name
-            target = local_qnames.get(target_name) or resolve(target_name)
+            if edge.relationship is RelationshipType.CONTAINS:
+                target = ctx.local_qnames.get(target_name) or resolve(target_name)
+            else:
+                target = _resolve_direct_or_namespace_target(
+                    edge,
+                    local_qnames=ctx.local_qnames,
+                    resolve=resolve,
+                    namespace_imports=ctx.namespace_imports,
+                    export_resolver=export_resolver,
+                )
 
             if target is None and edge.relationship is not RelationshipType.CONTAINS:
                 qualifier = edge.metadata.get("qualifier")
-                if isinstance(qualifier, str) and qualifier in namespace_imports:
-                    sym_id, _ = export_resolver.resolve_exported_symbol(
-                        namespace_imports[qualifier], target_name
-                    )
-                    target = sym_id
                 if (
-                    target is None
-                    and qualifier in {"this", "self"}
+                    qualifier in {"this", "self"}
                     and "." in edge.source_qualified_name
                 ):
                     class_scope = edge.source_qualified_name.rsplit(".", 1)[0]
-                    target = local_qnames.get(f"{class_scope}.{target_name}") or resolve(
+                    target = ctx.local_qnames.get(f"{class_scope}.{target_name}") or resolve(
                         f"{class_scope}.{target_name}"
                     )
                 if target is None:
@@ -1046,16 +1174,20 @@ def resolve_structural_edges(
                         type_id: str | None = None
                         if "." in rtype:
                             mod_alias, cls_name = rtype.rsplit(".", 1)
-                            if mod_alias in namespace_imports:
+                            if mod_alias in ctx.namespace_imports:
                                 type_id, _ = export_resolver.resolve_exported_symbol(
-                                    namespace_imports[mod_alias], cls_name
+                                    ctx.namespace_imports[mod_alias], cls_name
                                 )
                             if type_id is None:
-                                type_id = local_bindings.get(cls_name) or resolve(rtype)
+                                type_id = ctx.local_bindings.get(cls_name) or resolve(rtype)
                         else:
                             type_id = (
-                                local_bindings.get(rtype)
-                                or (local_qnames.get(f"{file_qname}.{rtype}") if file_qname else None)
+                                ctx.local_bindings.get(rtype)
+                                or (
+                                    ctx.local_qnames.get(f"{ctx.file_qname}.{rtype}")
+                                    if ctx.file_qname
+                                    else None
+                                )
                                 or resolve(rtype)
                             )
                         if type_id is not None:
@@ -1064,7 +1196,7 @@ def resolve_structural_edges(
                                 target = member_id
                                 break
                 if target is None:
-                    target = local_bindings.get(target_name)
+                    target = ctx.local_bindings.get(target_name)
 
             if target:
                 _record_merged_edge(

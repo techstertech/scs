@@ -183,6 +183,10 @@ class FakeGraph:
         return len(edges)
 
     def get_edges_sync(self, node_id: str, *, direction: str = "both") -> list[Edge]:
+        if node_id not in self.nodes:
+            raise RuntimeError(
+                f"storage error: invalid input: unknown node ID: {node_id}"
+            )
         return [
             Edge.model_validate({"id": "fake", **edge})
             for edge in self.edges

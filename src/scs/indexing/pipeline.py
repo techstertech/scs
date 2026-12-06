@@ -5,7 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+    Set as AbstractSet,
+)
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -715,6 +722,7 @@ class IngestionPipeline:
             qualified_to_id,
             repo_id=repo_id,
             replaced_ids=replaced_ids,
+            planned_node_ids=set(entity_node_ids.values()),
             planned_file_nodes=planned_file_nodes,
             file_qnames=file_qnames,
             file_descriptors_by_path=file_descriptors_by_path,
@@ -736,11 +744,24 @@ class IngestionPipeline:
         *,
         repo_id: int | None = None,
         replaced_ids: set[str] | None = None,
+        planned_node_ids: AbstractSet[str] | None = None,
         planned_file_nodes: Mapping[str, str] | None = None,
         file_qnames: Mapping[str, Mapping[str, str]] | None = None,
         file_descriptors_by_path: Mapping[str, Mapping[str, object]] | None = None,
     ) -> list[dict[str, object]]:
         retained_ids: dict[str, str | None] = {}
+        superseded: frozenset[str] = frozenset(replaced_ids or ())
+        planned_ids: frozenset[str] = (
+            frozenset(planned_node_ids)
+            if planned_node_ids is not None
+            else frozenset(qualified_to_id.values())
+            | frozenset((planned_file_nodes or {}).values())
+            | frozenset(
+                nid
+                for qmap in (file_qnames or {}).values()
+                for nid in qmap.values()
+            )
+        )
 
         def resolve(qualified_name: str) -> str | None:
             """Resolve unchanged symbols once, including negative lookups."""
@@ -749,16 +770,16 @@ class IngestionPipeline:
             if changed_id is not None:
                 return changed_id
             if qualified_name not in retained_ids:
-                retained_ids[qualified_name] = (
-                    self._graph.resolve_node_id_by_qualified_name_sync(
-                        repo_path, qualified_name
-                    )
+                resolved_id = self._graph.resolve_node_id_by_qualified_name_sync(
+                    repo_path, qualified_name
                 )
+                if resolved_id is not None and resolved_id in superseded:
+                    resolved_id = None
+                retained_ids[qualified_name] = resolved_id
             return retained_ids[qualified_name]
 
         has_js_ts = any(item.entry.language in _JS_TS_LANGUAGES for item in parsed)
         if repo_id is not None:
-            superseded = replaced_ids or set()
             file_nodes_by_path = {
                 path: node_id
                 for path, node_id in self._graph.get_file_node_map_sync(repo_id).items()
@@ -799,6 +820,8 @@ class IngestionPipeline:
             lower_file_nodes_by_path=lower_file_nodes_by_path,
             alias_configs=alias_configs,
             planned_file_nodes=planned_file_nodes,
+            planned_node_ids=planned_ids,
+            replaced_ids=superseded,
             resolve_js_ts_target=_resolve_js_ts_import_target,
         )
 
