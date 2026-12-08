@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2 - 2026-12-07
+
+- fix(deps): remediate Python and Rust security advisories by raising direct
+  minimums (`aiohttp>=3.14.4`, `mcp>=2.2.0`, `pytest>=9.0.3`,
+  `serde_json = "1.0.157"`) and updating locked packages (`aiohttp`, `mcp`,
+  `cryptography`, `filelock`, `virtualenv`, `pyjwt`, `multidict`,
+  `opentelemetry-api`, `serde_json`, `anyhow`, `cxx`, and `rustix`)
+
 ## 0.8.1 - 2026-12-05
 
 - fix(indexing): resolve planned `INHERITS` and `IMPLEMENTS` edges across all
