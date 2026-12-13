@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 - 2026-12-13
+
+- Request the configured reduced embedding dimension for documents and queries
+  on compatible Qwen3-Embedding-8B endpoints. Keep default requests unchanged.
+  See [configuration](docs/configuration.md) before changing existing indexes.
+
 ## 0.9.0 - 2026-12-13
 
 - Index assigned JavaScript functions, prototype methods and anonymous CommonJS

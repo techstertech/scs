@@ -9,8 +9,10 @@ from typing import Final, cast
 
 import aiohttp
 
+from scs.config import DEFAULT_LOCAL_EMBEDDING_DIMENSION, DEFAULT_LOCAL_EMBEDDING_MODEL
 from scs.providers.base import ProviderMetadata, ProviderUnavailableError
 
+QWEN_8B_MODELS: Final = frozenset({"Qwen3-Embedding-8B", DEFAULT_LOCAL_EMBEDDING_MODEL})
 EMBEDDINGS_PATH: Final[str] = "embeddings"
 DOCUMENT_PREFIX: Final[str] = "search_document"
 QUERY_PREFIX: Final[str] = "search_query"
@@ -94,6 +96,14 @@ class OpenAICompatibleEmbeddingProvider:
                     "model": self._model_name,
                     "input": batch,
                 }
+                # Compatible servers can reject optional parameters. Only request
+                # a shorter vector for models with known dimension support.
+                if (
+                    self._provider_name == "openai-compatible"
+                    and self._model_name.rsplit("/", 1)[-1] in QWEN_8B_MODELS
+                    and self._dimension < DEFAULT_LOCAL_EMBEDDING_DIMENSION
+                ):
+                    payload["dimensions"] = self._dimension
                 response = await self._post(payload)
                 vectors.extend(
                     self._parse_embeddings(response, expected_count=len(batch))

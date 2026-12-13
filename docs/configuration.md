@@ -138,9 +138,16 @@ that you trust with source-derived embedding text. SCS continues to run locally.
 The environment equivalent is
 `SCS_OPENAI_COMPATIBLE_TRUSTED_HOSTS='["embedding-host.example"]'`.
 In compatible-provider mode, SCS ignores OpenAI credentials and sends no
-authorization header. Changing the provider, model, or dimension quarantines
-incompatible vectors; the next indexing pass regenerates embeddings while
-preserving the structural graph.
+authorization header. For `Qwen3-Embedding-8B` and `Qwen3-Embedding-8B-4bit-DWQ`
+(including namespaced variants), a reduced `embedding_dimension` such as
+`1024` sends `dimensions` with both document and query requests. The server must
+return exactly that many values. The default remains 4096.
+
+A dimension change affects every project in the SCS home. Native stores
+require their original dimension. Before switching, save the registered paths,
+stop the daemon and back up the matching configuration and index state. Start
+with a fresh index root and enroll the available paths again. Do not mix
+vectors from different providers, models or dimensions.
 
 ## In-process MLX embeddings
 

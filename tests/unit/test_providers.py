@@ -507,3 +507,37 @@ def test_reranker_accepts_case_insensitive_exact_trust() -> None:
     )
 
     assert provider.endpoint == "http://model-host.tailnet.ts.net:10000/v1/rerank"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, dimension, expected",
+    [
+        ("mlx-community/Qwen3-Embedding-8B-4bit-DWQ", 1024, 1024),
+        ("Qwen/Qwen3-Embedding-8B", 512, 512),
+        ("Qwen3-Embedding-8B-4bit-DWQ", 4096, None),
+        ("other-embedding", 1024, None),
+    ],
+)
+async def test_reduced_embedding_dimensions_apply_to_documents_and_queries(
+    model: str, dimension: int, expected: int | None,
+) -> None:
+    requests: list[dict[str, object]] = []
+
+    async def request(payload: dict[str, object]) -> object:
+        requests.append(payload)
+        return {"data": [{"index": 0, "embedding": [1.0] * dimension}]}
+
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="http://localhost", model_name=model, dimension=dimension,
+        batch_size=1, request=request,
+    )
+    await provider.embed_documents(["first", "second"])
+    await provider.embed_query("query")
+
+    assert len(requests) == 3
+    for payload in requests:
+        if expected is None:
+            assert "dimensions" not in payload
+        else:
+            assert payload["dimensions"] == expected
