@@ -107,3 +107,19 @@ temporary lease.
 without query text, source text, file paths, job payloads, or results. Metrics
 use an HMAC repository identity, retain at most 30 days, and live in owner-only
 `metrics.db` and `metrics.key` files under `SCS_HOME`.
+
+## JavaScript package references
+
+SCS indexes top-level function assignments, prototype methods and anonymous
+CommonJS exports. Refresh older indexes with `scs index <repo-path>`. Unchanged
+JavaScript and TypeScript files with an old parser revision are parsed again.
+
+For sibling packages under `packages/`, SCS matches literal `api.use` and
+`api.export` registrations with calls in files listed by `api.addFiles` or
+`api.mainModule`. The package directory supplies the dependency name.
+Test and runtime scopes are separate. Calls can reference the global directly,
+a static method, or a prototype method when the parser infers its receiver.
+These are static candidates. SCS does
+not execute manifests, evaluate platform conditions or resolve dynamic lists.
+Ambiguous providers are skipped. Inspection gives incoming call sites in the
+calling file using zero-based lines.

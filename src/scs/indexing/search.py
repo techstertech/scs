@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Final, Literal, Protocol
@@ -22,6 +23,9 @@ BALANCED_RERANK_CANDIDATES: Final[int] = 24
 RECIPROCAL_RANK_CONSTANT: Final[int] = 60
 MAX_RERANK_DOCUMENT_CHARS: Final[int] = 4_096
 MAX_SEARCH_QUERIES: Final[int] = 5
+MIN_PROSE_TERMS: Final[int] = 3
+MAX_PROSE_TERMS: Final[int] = 32
+CODE_WORD: Final = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|\b)")
 BALANCED_RERANK_TIMEOUT_SECONDS: Final[float] = 5.0
 THOROUGH_RERANK_TIMEOUT_SECONDS: Final[float] = 30.0
 SearchMode = Literal["fast", "balanced", "thorough"]
@@ -156,11 +160,27 @@ class CodeSearchService:
             MAX_SEARCH_RESULTS,
             max(MINIMUM_CANDIDATE_COUNT, result_limit * CANDIDATE_MULTIPLIER),
         )
+        # A prose query can match a module's name more closely than the code
+        # implementing its behavior. Share the existing vector budget with a
+        # function-only lookup, using the same embedding for both searches.
+        prose_terms: tuple[str, ...] = ()
+        if (
+            self._reranker is not None
+            and search_mode != "fast"
+            and node_type is None
+            and len(effective_queries) == 1
+            and candidate_limit < MAX_SEARCH_RESULTS
+        ):
+            words = re.findall(r"[a-z]{4,}", query.casefold())[:MAX_PROSE_TERMS]
+            if len(set(words)) >= MIN_PROSE_TERMS:
+                prose_terms = tuple(dict.fromkeys(words))
+
         query_results = await asyncio.gather(
             *(
                 self._retrieve_query(
                     active_query,
                     query_index=query_index,
+                    expand_functions=bool(prose_terms),
                     node_type=node_type,
                     limit=candidate_limit,
                     repo_id=repo_id,
@@ -222,6 +242,10 @@ class CodeSearchService:
             else min(MAX_RERANK_CANDIDATES, len(fused))
         )
         rerank_candidates = fused[:rerank_pool_limit]
+        if prose_terms and mode == "semantic" and len(fused) > rerank_pool_limit:
+            rerank_candidates = self._implementation_pool(
+                fused, rerank_pool_limit, prose_terms
+            )
         rerank_limit = min(result_limit, len(rerank_candidates))
 
         rerank_started = perf_counter()
@@ -305,6 +329,7 @@ class CodeSearchService:
         query: str,
         *,
         query_index: int,
+        expand_functions: bool,
         node_type: NodeType | None,
         limit: int,
         repo_id: int | None,
@@ -319,7 +344,11 @@ class CodeSearchService:
         )
         semantic_task = asyncio.create_task(
             self._semantic_candidates(
-                query, node_type=node_type, limit=limit, repo_id=repo_id
+                query,
+                node_type=node_type,
+                limit=limit,
+                repo_id=repo_id,
+                expand_functions=expand_functions,
             )
         )
         lexical_result, semantic_result = await asyncio.gather(
@@ -364,6 +393,7 @@ class CodeSearchService:
         node_type: NodeType | None,
         limit: int,
         repo_id: int | None,
+        expand_functions: bool,
     ) -> tuple[list[SearchResult], bool, str | None, float, float]:
         provider = self._embeddings
         if provider is None:
@@ -386,7 +416,48 @@ class CodeSearchService:
             )
         except (ProviderUnavailableError, OSError, RuntimeError, ValueError) as exc:
             return [], False, str(exc), embedding_ms, self._elapsed_ms(vector_started)
+        if expand_functions and len(matches) == limit:
+            try:
+                functions = await asyncio.to_thread(
+                    self._graph.search_by_vector_sync,
+                    vector,
+                    node_type=NodeType.FUNCTION,
+                    limit=MAX_SEARCH_RESULTS - limit,
+                    repo_id=repo_id,
+                )
+            except (ProviderUnavailableError, OSError, RuntimeError, ValueError):
+                # This optional lookup must never discard the primary hits.
+                functions = []
+            seen = {match.node.id for match in matches}
+            matches.extend(item for item in functions if item.node.id not in seen)
+
         return matches, True, None, embedding_ms, self._elapsed_ms(vector_started)
+
+    @classmethod
+    def _implementation_pool(
+        cls, fused: list[CodeSearchMatch], limit: int, terms: tuple[str, ...]
+    ) -> list[CodeSearchMatch]:
+        """Keep the strongest hits and let the reranker compare implementations."""
+
+        head = fused[: limit * 3 // 4]
+        names = {item.node.name for item in head if item.node.type == NodeType.FUNCTION}
+
+        def coverage(match: CodeSearchMatch) -> int:
+            node = match.node
+            if node.type not in {NodeType.FUNCTION, NodeType.METHOD}:
+                return 0
+
+            # Split identifiers before matching abbreviated and plural words.
+            # A same-name implementation can have very different body text.
+            words = tuple(
+                hit.group().casefold()
+                for hit in CODE_WORD.finditer(cls._rerank_document(node))
+                if hit.end() - hit.start() >= 3
+            )
+            return int(node.name in names) + sum(term.startswith(words) for term in terms)
+
+        tail = sorted(fused[len(head):], key=coverage, reverse=True)
+        return head + tail[: limit - len(head)]
 
     @staticmethod
     def _fuse(

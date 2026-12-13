@@ -34,7 +34,8 @@ from scs.indexing.js_ts_imports import (
 )
 from scs.indexing.symbol_edges import (
     CROSS_BOUNDARY_REFERENCE_KINDS,
-    STRUCTURAL_EDGE_SCHEMA_VERSION,
+    package_calls,
+    parser_version,
     extract_file_descriptors,
     extract_html_script_edges,
     reconcile_cross_boundary_edges,
@@ -361,6 +362,10 @@ class IngestionPipeline:
             canonical, entries, force=False, sweep_deleted=False
         )
         result.files_deleted += self._delete_paths(canonical, deleted_paths)
+        # A manifest links two other files. Deleting it cannot cascade those edges.
+        if any(Path(path).name == "package.js" for path in deleted_paths):
+            repo_id = self._graph.get_or_create_repo_sync(canonical)
+            result.edges_created += self._reconcile_post_index_edges(canonical, repo_id)
         return result
 
     def cleanup_stale_files(self, repo_path: Path) -> IngestionResult:
@@ -415,7 +420,7 @@ class IngestionPipeline:
                         isinstance(rel, str)
                         and rel in hashes
                         and fnode.metadata.get("parser_version")
-                        != STRUCTURAL_EDGE_SCHEMA_VERSION
+                        != parser_version(rel)
                     ):
                         stale_parser_paths.add(rel)
                 if len(file_nodes) < page_size:
@@ -664,6 +669,9 @@ class IngestionPipeline:
         file_descriptors_by_path: dict[str, dict[str, object]] = {}
         for item in parsed:
             _, descriptors = extract_file_descriptors(item.edges)
+            calls = package_calls(item.entry.rel_path, item.edges, item.entities)
+            if calls:
+                descriptors["meteor_calls"] = calls
             if descriptors:
                 file_descriptors_by_path[item.entry.rel_path] = descriptors
             local_qnames = file_qnames.setdefault(item.entry.rel_path, {})
@@ -700,7 +708,7 @@ class IngestionPipeline:
                         item.entry.language != "text"
                         or item.entry.rel_path.lower().endswith((".html", ".htm"))
                     ):
-                        metadata["parser_version"] = STRUCTURAL_EDGE_SCHEMA_VERSION
+                        metadata["parser_version"] = parser_version(item.entry.rel_path)
                     if descriptors:
                         metadata.update(descriptors)
                 nodes.append(

@@ -1,12 +1,24 @@
 """Review impact follows indexed dependency evidence, never filename guesses."""
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from scs.graph.native import NativeGraph
 from scs.providers.base import ProviderMetadata
-from scs.services.impact import ChangedRange, changed_symbol_impact
+from scs.services.impact import ChangedRange, changed_symbol_impact, is_test_path
+
+
+def rows(value: object) -> list[dict[str, object]]:
+    return cast(list[dict[str, object]], value)
+
+
+@pytest.mark.parametrize("extension", ["js", "ts"])
+def test_plural_test_suffix_is_specific_to_the_filename(extension: str) -> None:
+    assert is_test_path(f"packages/example/client_tests.{extension}")
+    assert not is_test_path(f"packages/client_tests/example.{extension}")
+    assert not is_test_path(f"packages/example/client_tests.{extension}.map")
 
 
 def indexed_graph(tmp_path: Path) -> tuple[NativeGraph, str]:
@@ -44,12 +56,43 @@ def test_range_selects_changed_symbol_and_explains_indirect_test(tmp_path: Path)
     )], limit=10)
 
     assert result["affected_node_ids"] == ["changed"]
-    assert {node["id"] for node in result["dependents"]} == {"caller", "test"}
-    target, = result["test_targets"]
+    assert {node["id"] for node in rows(result["dependents"])} == {"caller", "test"}
+    target, = rows(result["test_targets"])
     assert target["file_path"] == "tests/test_client.py"
     assert target["evidence_kind"] == "static_dependency"
-    assert [edge["dependent_node_id"] for edge in target["evidence"][0]["dependency_path"]] == ["caller", "test"]
+    evidence, = rows(target["evidence"])
+    assert [edge["dependent_node_id"] for edge in rows(evidence["dependency_path"])] == ["caller", "test"]
     assert result["complete"] is True
+
+
+@pytest.mark.parametrize("direct_binding", [False, True])
+def test_importing_a_module_does_not_imply_using_its_bindings(
+    tmp_path: Path, direct_binding: bool,
+) -> None:
+    graph, repo = indexed_graph(tmp_path)
+    graph.batch_upsert_nodes_sync([{
+        "id": "module", "type": "file", "name": "client.py",
+        "repo_id": graph.get_or_create_repo_sync(repo), "metadata": {"file_path": "client.py"},
+    }])
+    graph.batch_upsert_edges_sync([
+        {"source_id": "module", "target_id": "caller", "relationship": "contains"},
+        {"source_id": "unrelated", "target_id": "module", "relationship": "imports"},
+    ])
+
+    expected = {"caller", "test"}
+    if direct_binding:
+        graph.batch_upsert_edges_sync([{
+            "source_id": "module", "target_id": "changed", "relationship": "references",
+            "metadata": {"reference_kind": "imports_named"},
+        }])
+        expected.add("module")
+
+    result = changed_symbol_impact(graph, repo, [ChangedRange(
+        file_path="src.py", start_line=1, end_line=1,
+    )], limit=10)
+
+    assert {node["id"] for node in rows(result["dependents"])} == expected
+    assert [target["file_path"] for target in rows(result["test_targets"])] == ["tests/test_client.py"]
 
 
 def test_test_search_is_independent_of_dependent_output_limit(tmp_path: Path) -> None:
@@ -59,7 +102,7 @@ def test_test_search_is_independent_of_dependent_output_limit(tmp_path: Path) ->
     )], limit=1)
 
     assert result["dependents_truncated"] is True
-    assert result["test_targets"][0]["file_path"] == "tests/test_client.py"
+    assert rows(result["test_targets"])[0]["file_path"] == "tests/test_client.py"
     assert result["complete"] is False
 
 

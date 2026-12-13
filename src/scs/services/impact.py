@@ -7,7 +7,7 @@ from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from scs.graph.models import SYMBOL_NODE_TYPES, Edge, Node, RelationshipType
+from scs.graph.models import SYMBOL_NODE_TYPES, Node, RelationshipType
 from scs.graph.native import NativeGraph
 
 MAX_REVIEW_NODES = 400
@@ -42,6 +42,7 @@ def is_test_path(path: str) -> bool:
     return bool(
         {"test", "tests", "__tests__"}.intersection(source.parts)
         or source.name.startswith("test_")
+        or source.name.endswith(("_tests.js", "_tests.ts"))
         or any(
             marker in source.name
             for marker in ("_test.", ".test.", ".spec.", "Tests.swift", "Test.java", "Tests.java")
@@ -59,7 +60,7 @@ def _span(node: Node) -> tuple[int, int] | None:
 def changed_symbol_impact(
     graph: NativeGraph, repo: str, ranges: list[ChangedRange], *, limit: int,
 ) -> dict[str, object]:
-    """Return shortest supported dependency paths, bounded to two incoming hops.
+    """Return shortest supported dependency paths, bounded by REVIEW_DEPTH.
 
     Containing classes are excluded when a more specific changed symbol exists.
     Output limits apply after traversal so callers cannot hide test candidates.
@@ -95,52 +96,32 @@ def changed_symbol_impact(
     paths: dict[str, list[dict[str, object]]] = {key: [] for key in sorted(seeds)}
     frontier = list(paths)
     edge_count = 0
-    for hop_idx in range(REVIEW_DEPTH):
-        batches = graph.batch_get_edges_sync(frontier, direction="incoming") if frontier else {}
-        owner_map: dict[str, str] = {}
-        owner_batches: dict[str, list[Edge]] = {}
-        if hop_idx >= 1 and frontier:
-            frontier_nodes = graph.batch_get_nodes_sync(frontier)
-            non_file_ids = {
-                node.id
-                for node in frontier_nodes
-                if node.type.value != "file"
+    for hop in range(REVIEW_DEPTH):
+        # A file can use a symbol directly. Its own importers may use entirely
+        # different exports, so continue through symbol dependencies only.
+        if hop and frontier:
+            symbols = {
+                node.id for node in graph.batch_get_nodes_sync(frontier)
+                if node.type in SYMBOL_NODE_TYPES
             }
-            for target in frontier:
-                if target not in non_file_ids:
-                    continue
-                for edge in batches.get(target, []):
-                    if (
-                        edge.relationship is RelationshipType.CONTAINS
-                        and edge.target_id == target
-                        and edge.source_id != target
-                    ):
-                        owner_map[target] = edge.source_id
-                        break
-            if owner_map:
-                owner_batches = graph.batch_get_edges_sync(
-                    sorted(set(owner_map.values())), direction="incoming"
-                )
+            frontier = [key for key in frontier if key in symbols]
+        if not frontier:
+            break
+
+        batches = graph.batch_get_edges_sync(frontier, direction="incoming")
         following: list[str] = []
         for target in frontier:
-            candidate_edges = list(batches.get(target, []))
-            owner_fid = owner_map.get(target)
-            if owner_fid is not None:
-                for owner_edge in owner_batches.get(owner_fid, []):
-                    if owner_edge not in candidate_edges:
-                        candidate_edges.append(owner_edge)
-            for edge in sorted(candidate_edges, key=lambda item: (item.source_id, item.relationship)):
-                expected_target = target if edge.target_id == target else owner_fid
-                if edge.relationship not in DEPENDENCY_RELATIONSHIPS or edge.target_id != expected_target:
+            for edge in sorted(batches.get(target, []), key=lambda item: (item.source_id, item.relationship)):
+                if edge.relationship not in DEPENDENCY_RELATIONSHIPS or edge.target_id != target:
                     continue
                 edge_count += 1
                 if edge_count > MAX_REVIEW_EDGES or len(paths) >= MAX_REVIEW_NODES:
                     bounded = True
                     break
-                if edge.source_id in paths or edge.source_id == expected_target:
+                if edge.source_id in paths or edge.source_id == target:
                     continue
                 step: dict[str, object] = {
-                    "dependent_node_id": edge.source_id, "affected_node_id": expected_target,
+                    "dependent_node_id": edge.source_id, "affected_node_id": target,
                     "relationship": edge.relationship.value,
                 }
                 for meta_key in (

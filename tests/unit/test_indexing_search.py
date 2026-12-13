@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import pytest
 
 from scs.graph.models import Node, NodeType, SearchResult
-from scs.indexing.search import CodeSearchService
+from scs.indexing.search import CodeSearchService, SearchMode
 from scs.providers.base import (
     ProviderMetadata,
     ProviderUnavailableError,
@@ -285,3 +285,69 @@ async def test_search_caps_rerank_candidates_for_thorough_and_balanced_modes() -
     assert balanced.degraded_stage is None
     assert len(balanced.matches) == 10
     assert reranker.calls[-1] == (24, 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["balanced", "thorough"])
+async def test_prose_reranking_considers_alternate_definitions_and_function_bodies(
+    mode: SearchMode,
+) -> None:
+    class DiscoveryGraph:
+        def __init__(self) -> None:
+            self.requests: list[tuple[NodeType | None, int]] = []
+
+        def search_by_name_sync(
+            self, query: str, *, node_type: NodeType | None, limit: int, repo_id: int | None
+        ) -> list[Node]:
+            return []
+
+        def search_by_vector_sync(
+            self,
+            vector: list[float],
+            *,
+            node_type: NodeType | None,
+            limit: int,
+            repo_id: int | None,
+        ) -> list[SearchResult]:
+            assert repo_id == 7
+            self.requests.append((node_type, limit))
+            if node_type is None:
+                candidates = [
+                    node("resolve"),
+                    *(node(f"result{i}") for i in range(limit - 1)),
+                ]
+            else:
+                alternate = node("other")
+                alternate.name = "resolve"
+                candidates = [
+                    node("resolve"),
+                    *(node(f"helper{i}") for i in range(limit - 3)),
+                    alternate,
+                    node("target", content="validateRecord(blobChecksum)"),
+                ]
+            return [
+                SearchResult(node=item, distance=index / limit)
+                for index, item in enumerate(candidates)
+            ]
+
+    class InspectPool:
+        metadata = RerankerMetadata("fake", "inspector")
+
+        async def rerank(
+            self, query: str, documents: Sequence[str], *, limit: int
+        ) -> list[RankedDocument]:
+            assert len(documents) == (24 if mode == "balanced" else 64)
+            assert len(set(documents)) == len(documents)
+            assert "package.resolve " in documents[0]
+            assert any("package.other " in doc for doc in documents)
+            assert any("package.target " in doc for doc in documents)
+            return [RankedDocument(index=i, score=1 / (i + 1)) for i in range(limit)]
+
+    graph = DiscoveryGraph()
+    response = await CodeSearchService(graph, Provider(), InspectPool()).search(
+        "Where do we validate blob checksums?", search_mode=mode, limit=10, repo_id=7
+    )
+
+    assert response.reranker_applied
+    assert [kind for kind, _ in graph.requests] == [None, NodeType.FUNCTION]
+    assert sum(limit for _, limit in graph.requests) <= 200

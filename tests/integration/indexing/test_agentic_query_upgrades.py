@@ -1113,3 +1113,28 @@ async def test_monorepo_python_and_ts_receiver_types_and_multi_rel_traversal(
                 )
                 assert res["degraded_stages"] == [], f"{playbook}({sym}) degraded: {res['trace']}"
                 assert res["evidence"]["relationships"], f"{playbook}({sym}) had no relationships"
+
+
+@pytest.mark.asyncio
+async def test_inspect_incoming_call_uses_caller_coordinates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.js").write_text("exports.keep = function () {};\n")
+    (repo / "build.js").write_text(
+        "const {keep} = require('./keep');\n\n"
+        "module.exports = async function () { return { clean: { keep: keep() } }; };\n"
+    )
+
+    async with _running_indexed_daemon(tmp_path / "d", repo, monkeypatch) as (_, client):
+        result = await client.call("knowledge.query", {
+            "repo_path": str(repo), "goal": "Inspect declarations",
+            "playbook": "INSPECT_FILES", "file_paths": ["keep.js"],
+        })
+        calls = [
+            (edge["file_path"], edge["start_line"])
+            for edge in result["evidence"]["relationships"]
+            if edge.get("reference_kind") == "calls"
+        ]
+        assert calls == [("build.js", 2)]

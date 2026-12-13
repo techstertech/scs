@@ -777,7 +777,7 @@ class QueryOrchestrator:
                                             "source_id": edge.get("source_id"),
                                             "target_id": edge.get("target_id"),
                                             "relationship": edge.get("relationship"),
-                                            "file_path": file_path,
+                                            "file_path": edge.get("file_path", file_path),
                                             "stage": "inspect",
                                         }
                                         edge_meta = edge.get("metadata")

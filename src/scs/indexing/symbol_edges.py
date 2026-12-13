@@ -12,12 +12,22 @@ from typing import Protocol, cast
 from scs.graph.models import Edge, Node, NodeType, RelationshipType, SYMBOL_NODE_TYPES
 from scs.indexing.js_ts_imports import (
     JS_TS_LANGUAGES,
+    JS_TS_SUFFIXES,
     TsConfigAliases,
     resolve_js_ts_import_target,
 )
 from scs.indexing.parser.base import ParsedEdge, ParsedEntity
 
-STRUCTURAL_EDGE_SCHEMA_VERSION = 3
+BASE_PARSER_VERSION = 3
+JS_TS_PARSER_VERSION = 4
+
+
+def parser_version(path: str) -> int:
+    """Invalidate only the languages whose extraction rules changed."""
+
+    return JS_TS_PARSER_VERSION if path.lower().endswith(JS_TS_SUFFIXES) else BASE_PARSER_VERSION
+
+
 MAX_REEXPORT_DEPTH = 5
 MAX_SITES_PER_EDGE = 16
 MAX_FILE_DESCRIPTORS = 200
@@ -43,10 +53,11 @@ DESCRIPTOR_REFERENCE_KINDS: frozenset[str] = frozenset(
         "bridge_provider",
         "bridge_caller",
         "export_default",
+        "meteor_registration",
     }
 )
 CROSS_BOUNDARY_REFERENCE_KINDS: frozenset[str] = frozenset(
-    {"http_route", "rpc_bridge"}
+    {"http_route", "rpc_bridge", "meteor_package"}
 )
 _REFERENCE_PRIORITY: dict[str, int] = {
     "calls": 0,
@@ -152,6 +163,7 @@ def extract_file_descriptors(
     bridge_providers: list[dict[str, object]] = []
     bridge_callers: list[dict[str, object]] = []
     seen_descriptors: set[tuple[str, str]] = set()
+    registrations: list[dict[str, object]] = []
     default_export: str | None = None
 
     for edge in edges:
@@ -170,7 +182,10 @@ def extract_file_descriptors(
         if dedup_key in seen_descriptors:
             continue
         seen_descriptors.add(dedup_key)
-        if ref_kind == "http_route_handler":
+        if ref_kind == "meteor_registration":
+            if len(registrations) < MAX_FILE_DESCRIPTORS:
+                registrations.append(meta)
+        elif ref_kind == "http_route_handler":
             if len(http_handlers) < MAX_FILE_DESCRIPTORS:
                 http_handlers.append(meta)
         elif ref_kind == "http_route_client":
@@ -184,6 +199,8 @@ def extract_file_descriptors(
                 bridge_callers.append(meta)
 
     descriptors: dict[str, object] = {}
+    if registrations:
+        descriptors["meteor_registrations"] = registrations
     if http_handlers:
         http_handlers.sort(
             key=lambda item: (
@@ -1296,6 +1313,92 @@ def _http_paths_match(client_norm: str, handler_norm: str) -> bool:
     return has_static_match
 
 
+def package_calls(
+    path: str, edges: Sequence[ParsedEdge], entities: Sequence[ParsedEntity],
+) -> list[dict[str, object]]:
+    """Keep call sites for re-linking when only a package manifest changes."""
+
+    if "packages" not in path.split("/") or not path.endswith(JS_TS_SUFFIXES):
+        return []
+    local = {entity.name for entity in entities}
+    calls: dict[str, dict[str, object]] = {}
+    for edge in edges:
+        name = edge.target_qualified_name
+        if edge.relationship is not RelationshipType.CALLS or "." in name:
+            continue
+        receiver = edge.metadata.get("receiver_type")
+        qualifier = edge.metadata.get("qualifier")
+        if isinstance(receiver, str) and receiver:
+            name = f"{receiver}.prototype.{name}"
+        elif isinstance(qualifier, str) and qualifier:
+            name = f"{qualifier}.{name}"
+        if name.partition(".")[0] in local:
+            continue
+        if name not in calls and len(calls) >= MAX_FILE_DESCRIPTORS:
+            continue
+        calls[name] = merge_edge_metadata(calls.get(name, {}), edge.metadata)
+    return [{"name": name, **metadata} for name, metadata in calls.items()]
+
+
+def _link_package_globals(
+    files: Sequence[Node],
+    symbols: Callable[[str], dict[str, str]],
+    record: Callable[[str, str, dict[str, object]], None],
+) -> None:
+    """Match static Meteor exports and calls within sibling package roots."""
+
+    by_path = {str(node.metadata.get("file_path", node.name)): node for node in files}
+    scopes: dict[tuple[str, str], dict[str, set[str]]] = {}
+    for path, node in by_path.items():
+        root = posixpath.dirname(path)
+        for item in cast(list[dict[str, object]], node.metadata.get("meteor_registrations", [])):
+            scope = scopes.setdefault((root, str(item["scope"])), {})
+            operation = str(item["operation"])
+            values = cast(list[str], item["values"])
+            if operation in {"addFiles", "mainModule"}:
+                for value in values:
+                    target = posixpath.normpath(posixpath.join(root, value))
+                    if target.startswith(root + "/") and target in by_path:
+                        scope.setdefault("files", set()).add(target)
+            else:
+                scope.setdefault(operation, set()).update(values)
+
+    # A package can register different files for different platforms. Avoid
+    # guessing when several of them declare the same exported identifier.
+    exports: dict[str, dict[str, set[str]]] = {}
+    for (root, scope), manifest in scopes.items():
+        if scope != "onUse" or "export" not in manifest:
+            continue
+        for path in sorted(manifest.get("files", ())):
+            definitions = symbols(path)
+            prefix = str(by_path[path].metadata.get("qualified_name", "")) + "."
+            for qualified, node_id in definitions.items():
+                if not qualified.startswith(prefix):
+                    continue
+                name = qualified.removeprefix(prefix)
+                if name.partition(".")[0] in manifest["export"]:
+                    exports.setdefault(root, {}).setdefault(name, set()).add(node_id)
+
+    for (root, _), manifest in scopes.items():
+        available: dict[str, set[str]] = {}
+        for spec in manifest.get("use", ()):
+            package = spec.partition("@")[0]
+            if not package or "/" in package:
+                continue
+            dependency = posixpath.join(posixpath.dirname(root), package)
+            for name, targets in exports.get(dependency, {}).items():
+                available.setdefault(name, set()).update(targets)
+        if not available:
+            continue
+        for path in sorted(manifest.get("files", ())):
+            caller = by_path[path]
+            calls = cast(list[dict[str, object]], caller.metadata.get("meteor_calls", []))
+            for call in calls:
+                targets = available.get(str(call["name"]))
+                if targets and len(targets) == 1:
+                    record(caller.id, next(iter(targets)), {**call, "reference_kind": "meteor_package"})
+
+
 def reconcile_cross_boundary_edges(
     *,
     graph: SymbolEdgeGraph,
@@ -1313,6 +1416,8 @@ def reconcile_cross_boundary_edges(
         any(
             key in node.metadata
             for key in (
+                "meteor_registrations",
+                "meteor_calls",
                 "http_handlers",
                 "http_clients",
                 "bridge_providers",
@@ -1400,6 +1505,8 @@ def reconcile_cross_boundary_edges(
                     sym_map[fq] = node.id
         lazy_file_symbols[rel_path] = sym_map
         return sym_map
+
+    _link_package_globals(file_nodes, symbols_for_file, record_cross_edge)
 
     def resolve_handler_node(file_node: Node, desc: dict[str, object]) -> str:
         rel_path = str(file_node.metadata.get("file_path", file_node.name))
@@ -1573,7 +1680,9 @@ def reconcile_cross_boundary_edges(
         for target_id in dict.fromkeys(matched_targets):
             record_cross_edge(source_id, target_id, dict(edge_meta))
 
-    _delete_stale_cross_boundary_edges(graph, file_nodes, desired)
+    # A capped scan cannot disprove relationships to unvisited providers.
+    if len(file_nodes) < MAX_BRIDGE_FILES:
+        _delete_stale_cross_boundary_edges(graph, file_nodes, desired)
 
     if not desired:
         return 0

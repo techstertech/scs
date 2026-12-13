@@ -1987,6 +1987,91 @@ fn emit_signature_type_references(
     }
 }
 
+/// Limit registration inference to direct calls. A nested function can shadow
+/// the callback parameter, and a manifest is untrusted code we never execute.
+fn direct_calls(body: Node) -> Vec<Node> {
+    if body.kind() == "call_expression" {
+        return vec![body];
+    }
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor)
+        .filter(|stmt| stmt.kind() == "expression_statement")
+        .filter_map(|stmt| stmt.named_child(0))
+        .filter(|expr| expr.kind() == "call_expression")
+        .collect()
+}
+
+fn first_argument(call: Node) -> Option<Node> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let first = args.named_children(&mut cursor).find(|arg| !arg.is_extra());
+    first
+}
+
+fn emit_meteor_registrations(
+    root: Node,
+    source: &[u8],
+    module_name: &str,
+    edges: &mut Vec<ParsedEdge>,
+) {
+    for hook in direct_calls(root) {
+        let Some(callee) = hook.child_by_field_name("function") else { continue };
+        let scope = match dotted_member_name(&callee, source).as_deref() {
+            Some("Package.onUse") => "onUse",
+            Some("Package.onTest") => "onTest",
+            _ => continue,
+        };
+        let Some(callback) = first_argument(hook) else { continue };
+        if !matches!(callback.kind(), "function_expression" | "arrow_function") {
+            continue;
+        }
+        let binding = callback.child_by_field_name("parameter")
+            .or_else(|| callback.child_by_field_name("parameters")?.named_child(0))
+            .and_then(|param| param_binding_name(param, source));
+        let (Some(api), Some(body)) = (binding, callback.child_by_field_name("body")) else {
+            continue;
+        };
+
+        for call in direct_calls(body) {
+            let Some(target) = call.child_by_field_name("function")
+                .and_then(|func| dotted_member_name(&func, source)) else { continue };
+            let Some((receiver, operation)) = target.split_once('.') else { continue };
+            if receiver != api || !matches!(operation, "use" | "export" | "addFiles" | "mainModule") {
+                continue;
+            }
+            // Later arguments select architectures or options, never package names.
+            let Some(arg) = first_argument(call) else { continue };
+            let values: Vec<String> = if arg.kind() == "array" {
+                let mut cursor = arg.walk();
+                arg.named_children(&mut cursor)
+                    .filter_map(|item| extract_string_literal(&item, source))
+                    .collect()
+            } else {
+                extract_string_literal(&arg, source).into_iter().collect()
+            };
+            if values.is_empty() {
+                continue;
+            }
+
+            let metadata = HashMap::from([
+                ("reference_kind".to_string(), json!("meteor_registration")),
+                ("scope".to_string(), json!(scope)),
+                ("operation".to_string(), json!(operation)),
+                ("values".to_string(), json!(values)),
+                ("start_line".to_string(), json!(call.start_position().row)),
+                ("end_line".to_string(), json!(call.end_position().row)),
+                ("enclosing_symbol".to_string(), json!(module_name)),
+            ]);
+            edges.push(ParsedEdge::with_metadata(
+                module_name.to_string(),
+                format!("__scs_meteor_registration__:{scope}:{operation}:{}", call.start_byte()),
+                "references",
+                metadata,
+            ));
+        }
+    }
+}
+
 fn commonjs_export_target(left: Node, source: &[u8]) -> Option<Option<String>> {
     if left.kind() != "member_expression" {
         return None;
@@ -2898,11 +2983,15 @@ impl TypeScriptParser {
             return;
         }
         let qualified = format!("{}.{name}", scope_stack.join("."));
-        let kind = if scope_stack.len() > 1 {
+        // An assigned method can extend a receiver defined in another file.
+        // Keep the full path for identity and the leaf for symbol lookup.
+        let member = name.rsplit_once('.').filter(|_| name != "module.exports");
+        let kind = if scope_stack.len() > 1 || member.is_some() {
             NodeType::Method
         } else {
             NodeType::Function
         };
+        let name = member.map(|(_, leaf)| leaf.to_string()).unwrap_or(name);
         let signature = fn_signature(&fn_node, "parameters", Some("parameter"), source);
         let raw = get_text(&fn_node, source);
         let complexity = count_complexity(&fn_node, source, &self.language_name);
@@ -3656,34 +3745,26 @@ impl TypeScriptParser {
                             global_aliases,
                         );
                     }
-                } else if matches!(right.kind(), "function_expression" | "generator_function") {
-                    let fn_name = right
+                } else if matches!(
+                    right.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                ) {
+                    // Anonymous CommonJS exports still own their body and call sites.
+                    let name = right
                         .child_by_field_name("name")
-                        .filter(|n| n.kind() == "identifier")
                         .map(|n| get_text(&n, source).to_string())
-                        .unwrap_or_default();
-                    if !fn_name.is_empty() {
-                        let doc_node = node.parent().unwrap_or(node);
-                        self.handle_function_value(
-                            fn_name,
-                            right,
-                            doc_node,
-                            source,
-                            module_name,
-                            entities,
-                            edges,
-                            scope_stack,
-                            global_aliases,
-                        );
-                    } else if let Some(body) = right.child_by_field_name("body") {
-                        self.extract_module_imports_in_subtree(
-                            body,
-                            source,
-                            module_name,
-                            entities,
-                            edges,
-                        );
-                    }
+                        .unwrap_or_else(|| "module.exports".to_string());
+                    self.handle_function_value(
+                        name,
+                        right,
+                        node.parent().unwrap_or(node),
+                        source,
+                        module_name,
+                        entities,
+                        edges,
+                        scope_stack,
+                        global_aliases,
+                    );
                 } else {
                     self.walk_node(
                         right,
@@ -3704,34 +3785,30 @@ impl TypeScriptParser {
                     edges,
                     global_aliases,
                 );
-                if left.kind() == "member_expression"
-                    && matches!(
-                        right.kind(),
-                        "arrow_function" | "function_expression" | "generator_function"
-                    )
-                {
-                    if let (Some(obj), Some(prop)) = (
-                        left.child_by_field_name("object"),
-                        left.child_by_field_name("property"),
-                    ) {
-                        let prop_name = get_text(&prop, source).trim();
-                        if is_global_root_node(obj, source, global_aliases)
-                            && is_custom_global_prop(prop_name)
-                        {
-                            let doc_node = node.parent().unwrap_or(node);
-                            self.handle_function_value(
-                                prop_name.to_string(),
-                                right,
-                                doc_node,
-                                source,
-                                module_name,
-                                entities,
-                                edges,
-                                scope_stack,
-                                global_aliases,
-                            );
-                            return;
-                        }
+                if matches!(
+                    right.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                ) {
+                    let name = match left.child_by_field_name("object") {
+                        Some(obj) if is_global_root_node(obj, source, global_aliases) => left
+                            .child_by_field_name("property")
+                            .map(|prop| get_text(&prop, source).trim().to_string())
+                            .filter(|prop| is_custom_global_prop(prop)),
+                        _ => dotted_member_name(&left, source),
+                    };
+                    if let Some(name) = name {
+                        self.handle_function_value(
+                            name,
+                            right,
+                            node.parent().unwrap_or(node),
+                            source,
+                            module_name,
+                            entities,
+                            edges,
+                            scope_stack,
+                            global_aliases,
+                        );
+                        return;
                     }
                 }
                 self.walk_node(
@@ -3785,6 +3862,10 @@ impl LanguageParser for TypeScriptParser {
             imports: Vec::new(),
             cyclomatic_complexity: None,
         });
+
+        if file_path.rsplit('/').next() == Some("package.js") {
+            emit_meteor_registrations(tree.root_node(), source_bytes, &module_name, &mut edges);
+        }
 
         let scope_stack = vec![module_name.clone()];
         let global_aliases = HashSet::new();
@@ -4055,6 +4136,91 @@ function loadLazy() {
                         && e.target_qualified_name == target),
                 "missing imports edge for {target}"
             );
+        }
+    }
+
+    #[test]
+    fn meteor_registrations_follow_only_literal_callback_bindings_in_manifests() {
+        let parser = TypeScriptParser::new("javascript");
+        let source = r#"Package.onUse(function (api) {
+    api.export("Counter");
+    api.mainModule("index.js", "client");
+    api.addFiles(["one.js", /* ignored */ "two.js"]);
+    api.use(dynamic);
+    other.use("unrelated");
+    api.addAssets("icon.svg");
+    defer(() => api.use("nested"));
+});
+Package.onTest(ctx => ctx.use(["counter", "runner"], "server"));
+Package.describe(api => api.use("ignored"));
+"#;
+        for (path, count) in [("lib/package.js", 4), ("lib/app.js", 0)] {
+            let (_, edges) = parser.parse(source, path);
+            let registrations: Vec<_> = edges.iter()
+                .filter(|e| e.metadata.get("reference_kind") == Some(&json!("meteor_registration")))
+                .map(|e| &e.metadata)
+                .collect();
+            assert_eq!(registrations.len(), count);
+            if count > 0 {
+                for (entry, (scope, operation, values, line)) in registrations.iter().zip([
+                    ("onUse", "export", vec!["Counter"], 1),
+                    ("onUse", "mainModule", vec!["index.js"], 2),
+                    ("onUse", "addFiles", vec!["one.js", "two.js"], 3),
+                    ("onTest", "use", vec!["counter", "runner"], 9),
+                ]) {
+                    assert_eq!(entry["scope"], scope);
+                    assert_eq!(entry["operation"], operation);
+                    assert_eq!(entry["values"], json!(values));
+                    assert_eq!(entry["start_line"], line);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_assigned_functions_and_preserves_member_owners() {
+        let parser = TypeScriptParser::new("javascript");
+        let source = r#"Cell = function (value) { this.value = value; };
+Cell.prototype.set = function (value) { notify(value); };
+Scheduler.set = () => schedule();
+factory().set = () => dynamic();
+"#;
+        let (entities, edges) = parser.parse(source, "state.js");
+        for (line, qualified, kind) in [
+            (0, "state.Cell", NodeType::Function),
+            (1, "state.Cell.prototype.set", NodeType::Method),
+            (2, "state.Scheduler.set", NodeType::Method),
+        ] {
+            let entity = entities.iter().find(|e| e.qualified_name == qualified)
+                .unwrap_or_else(|| panic!("missing {qualified}"));
+            assert_eq!(entity.kind, kind);
+            assert_eq!(entity.start_line, line);
+            assert_eq!(entity.name, qualified.rsplit('.').next().unwrap());
+        }
+        assert_eq!(entities.iter().filter(|e| e.name == "set").count(), 2);
+        assert!(edges.iter().any(|e| e.source_qualified_name == "state.Cell.prototype.set"
+            && e.relationship == "calls" && e.target_qualified_name == "notify"));
+    }
+
+    #[test]
+    fn tracks_nested_calls_in_anonymous_commonjs_exports() {
+        let parser = TypeScriptParser::new("javascript");
+        for function in ["async function ()", "() =>"] {
+            let source = format!(r#"module.exports = {function} {{
+    return [
+        {{ ...(prod && {{ clean: {{ keep: preserve(client) }} }}) }},
+        {{ clean: {{ keep: preserve(server) }} }},
+    ];
+}};"#);
+            let (entities, edges) = parser.parse(&source, "config.js");
+            let export = entities.iter().find(|e| e.qualified_name == "config.module.exports")
+                .expect("anonymous callable export");
+            assert_eq!((export.start_line, export.end_line), (0, 5));
+            let calls = edges.iter().find(|e| e.relationship == "calls"
+                && e.source_qualified_name == export.qualified_name
+                && e.target_qualified_name == "preserve").unwrap();
+            assert_eq!(calls.metadata["sites"][0]["start_line"], 2);
+            assert_eq!(calls.metadata["sites"][1]["start_line"], 3);
         }
     }
 

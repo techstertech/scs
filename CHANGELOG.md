@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 - 2026-12-13
+
+- Index assigned JavaScript functions, prototype methods and anonymous CommonJS
+  exports. Attribute nested calls to their enclosing functions.
+- Link calls to exported globals through literal Meteor package registrations.
+  Recognize JavaScript and TypeScript files ending in `_tests` as test candidates.
+- Report incoming inspection locations in the caller file. Follow connected
+  symbol paths for range impact and stop at file-level consumers.
+- Give implementation candidates space in reranked natural-language searches.
+- Refresh existing repositories with `scs index <repo-path>` to update derived
+  JavaScript and TypeScript evidence. No database migration is required.
+
 ## 0.8.2 - 2026-12-07
 
 - fix(deps): remediate Python and Rust security advisories by raising direct

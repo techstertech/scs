@@ -27,7 +27,7 @@ from scs.indexing.search import (
     CodeSearchService,
     SearchMode,
 )
-from scs.indexing.symbol_edges import STRUCTURAL_EDGE_SCHEMA_VERSION
+from scs.indexing.symbol_edges import parser_version
 from scs.providers.base import EmbeddingProvider, RerankingProvider
 from scs.source_paths import validated_source_path
 from scs.services.impact import (
@@ -1043,17 +1043,21 @@ class SCSServiceRoutes:
             )
         ]
         limited_edges = ordered_edges[:edge_limit]
-        edges: dict[str, list[Edge]] = {}
+        # An incoming edge carries coordinates in the caller, which can be
+        # outside both the inspected file and the selected declaration page.
+        sources = sorted({edge.source_id for _, edge in limited_edges} - set(selected_node_ids))
+        callers = await asyncio.to_thread(graph.batch_get_nodes_sync, sources) if sources else []
+        paths = {node.id: node.metadata.get("file_path") for node in [*nodes, *callers]}
+        edges: dict[str, list[dict[str, object]]] = {}
         for node_id, edge in limited_edges:
-            edges.setdefault(node_id, []).append(edge)
+            item = _edge_dict(edge)
+            item["file_path"] = paths.get(edge.source_id)
+            edges.setdefault(node_id, []).append(item)
         return {
             "repo_path": canonicalize_repo_path(repo_path),
             "file_path": Path(file_path).as_posix(),
             "nodes": [_node_dict(node) for node in nodes],
-            "edges": {
-                node_id: [_edge_dict(edge) for edge in values]
-                for node_id, values in edges.items()
-            },
+            "edges": edges,
             "nodes_truncated": len(node_ids) > len(selected_node_ids),
             "edges_truncated": len(ordered_edges) > len(limited_edges),
         }
@@ -1158,7 +1162,7 @@ class SCSServiceRoutes:
                                 ):
                                     if (
                                         fnode.metadata.get("parser_version")
-                                        != STRUCTURAL_EDGE_SCHEMA_VERSION
+                                        != parser_version(rel)
                                     ):
                                         dirty.append(str(target))
                                     break
