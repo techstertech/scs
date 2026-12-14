@@ -53,6 +53,8 @@ digests and up to 64 MiB of packed vectors, with a limit of 16,384 entries
 across all projects. Eviction and daemon restarts make subsequent requests
 cold. Project deletion and forced reindexing clear the project's entries.
 
+SCS groups uncached inputs by character count within each indexing chunk
+to reduce padding. It restores the original order before storage.
 Every node retains its own vector record and complete-file checkpoint checks.
 Interactive queries bypass this cache. The HTTP adapter admits queries during
 an active document request and waits for them before starting the next one.

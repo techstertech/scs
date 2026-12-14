@@ -35,10 +35,10 @@ def test_edit_reuses_unchanged_text_across_jobs(repository: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_duplicates_preserve_order_and_queries_bypass_cache() -> None:
+async def test_grouped_misses_restore_input_order_and_queries_bypass_cache() -> None:
     model = FakeEmbeddings()
     bound = DocumentCache().bind(model, "project", "generation")
-    texts = ["one", "one", "longer"]
+    texts = ["longer", "one", "longer"]
     expected = [[float(len(text)), 1.0] for text in texts]
 
     assert await bound.embed_documents(texts) == expected

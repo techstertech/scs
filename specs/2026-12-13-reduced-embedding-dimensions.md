@@ -1,9 +1,11 @@
 ---
-status: validating
+status: shipped
 project: scs
 project-root: /Users/leonardo/Repositories/scs
 created: 2026-12-13
 updated: 2026-12-13
+implementation:
+  commits: [df0a3f0]
 owner: indexing
 ---
 
@@ -32,3 +34,14 @@ backup hashes and restoration before switching. Use separate stores because
 the native database validates its dimension on open. Rebuild from the original
 repository paths. Do not enroll missing directories. To roll back, stop the
 writer, restore the prior configuration and matched stores, then check readiness.
+
+## Verification results
+
+`just verify` passed with 711 Python tests and 177 Rust checks. Two opt-in
+Rust benchmarks were skipped. Live synthetic document and query requests
+returned 1,024 values. The external backup passed 60 checksum comparisons
+and a restoration check. All seven reachable registrations retained their IDs.
+After a follow-up for concurrent edits, `get_graph_stats` reported both search
+modes ready and matching node, embedding and vector counts for every project.
+Two unavailable paths were skipped. See the [query evidence](2026-12-13-javascript-query-evidence.md)
+for the post-switch search results.

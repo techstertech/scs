@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.3 - 2026-12-13
+
+- Group uncached document inputs by length to reduce embedding batch padding.
+  Preserve node order, request limits and interactive query priority.
+
 ## 0.9.2 - 2026-12-13
 
 - Reuse identical document embeddings across warm indexing jobs within a

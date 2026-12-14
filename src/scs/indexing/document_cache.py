@@ -86,6 +86,9 @@ class _JobEmbeddings:
                 resolved[text] = vector
 
         if missing:
+            # Similar lengths reduce padding in provider microbatches. The
+            # final lookup restores node order, including duplicate inputs.
+            missing.sort(key=len)
             vectors = await self.provider.embed_documents(missing)
             if len(vectors) != len(missing) or any(len(v) != identity.dimension for v in vectors):
                 raise ProviderUnavailableError("Embedding response shape does not match inputs")

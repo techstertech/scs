@@ -1,9 +1,11 @@
 ---
-status: validating
+status: shipped
 project: scs
 project-root: /Users/leonardo/Repositories/scs
 created: 2026-12-13
 updated: 2026-12-13
+implementation:
+  commits: [fa301f2]
 owner: code-intelligence
 ---
 
@@ -35,3 +37,15 @@ Use parser fixtures, real graph ingestion, incremental manifest edits and
 query tests. Run the release gate. After installation, refresh the Meteor
 index and repeat the original probes against the running service.
 Report ranking separately because provider output can vary.
+
+## Verification results
+
+`just verify` passed with 707 Python tests and 177 Rust checks. Two opt-in
+Rust benchmarks were skipped. On the refreshed checkout, `query_code`
+resolved the constructor, assigned methods and anonymous CommonJS export.
+Inspection and references agreed on six test calls and two production calls.
+Impact found both registered test files. The app directory change returned
+10 dependents and no unrelated test targets. Both original behavior queries
+ranked the intended implementation first when idle. An alternate wording
+about the CLI still missed the app directory function. Under concurrent
+indexing, four discovery probes degraded. Dynamic manifests remain out of scope.
