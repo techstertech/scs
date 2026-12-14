@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,7 @@ class UnavailableEmbeddings:
     def metadata(self) -> ProviderMetadata:
         return ProviderMetadata("test", "unavailable", 2, False, "offline")
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         del texts
         raise ProviderUnavailableError("synthetic provider outage")
 
@@ -40,7 +41,7 @@ class FailsSecondBatchEmbeddings(FakeEmbeddings):
         self.calls = 0
         self.fail_second_batch = True
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         self.calls += 1
         if self.fail_second_batch and self.calls == 2:
             raise ProviderUnavailableError("synthetic second-batch outage")
@@ -54,7 +55,7 @@ class MutatesSourceEmbeddings(FakeEmbeddings):
         super().__init__()
         self._source = source
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         vectors = await super().embed_documents(texts)
         self._source.write_text("def changed_during_embedding():\n    pass\n")
         return vectors

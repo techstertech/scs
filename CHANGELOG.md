@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.2 - 2026-12-13
+
+- Reuse identical document embeddings across warm indexing jobs within a
+  project generation. Preserve separate vector records for every node.
+- Give interactive embedding queries priority before the next background
+  HTTP request. Keep request waits bounded.
+- Add a [synthetic throughput benchmark](docs/indexing.md#measure-http-embedding-throughput)
+  for OpenAI-compatible embedding endpoints.
+
 ## 0.9.1 - 2026-12-13
 
 - Request the configured reduced embedding dimension for documents and queries

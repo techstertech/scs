@@ -45,6 +45,34 @@ Use `scs index <repo-path>` after upgrading to remove old dependency entries
 and finish missing embeddings. This reconciles the index and preserves source.
 `scs reindex` forces a frozen file snapshot and does not sweep excluded paths.
 
+## Reuse document embeddings
+
+The daemon reuses vectors when the exact model input is unchanged within the
+same project generation, provider, model and dimension. The cache keeps
+digests and up to 64 MiB of packed vectors, with a limit of 16,384 entries
+across all projects. Eviction and daemon restarts make subsequent requests
+cold. Project deletion and forced reindexing clear the project's entries.
+
+Every node retains its own vector record and complete-file checkpoint checks.
+Interactive queries bypass this cache. The HTTP adapter admits queries during
+an active document request and waits for them before starting the next one.
+The server controls execution order for requests already in flight.
+
+## Measure HTTP embedding throughput
+
+When the configured `openai_compatible` endpoint is idle, run
+`uv run --frozen python scripts/benchmark-embeddings.py --run` from the checkout.
+This sends 3,072 generated documents and 12 synthetic queries. It reads no
+repository content and leaves the index and settings unchanged.
+
+Each JSON line reports one trial with 256 documents, batch size 32, 64, or 128,
+one or two independent document clients, and mixed or length-sorted input.
+Compare successful documents per second with the latency of one concurrent
+query from a separate client. A null `query_ms` or positive `batch_errors`
+indicates a failed request. The script finishes the matrix and exits nonzero
+on failure. Repeat before drawing conclusions about interactive latency.
+The benchmark measures provider traffic only, excluding indexing and storage.
+
 ## Automatic reindexing
 
 SCS automatically reconciles every active enrolled project from Git-visible

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from math import isfinite
+from threading import Lock
 from typing import Final, cast
 
 import aiohttp
@@ -50,6 +54,9 @@ class OpenAICompatibleEmbeddingProvider:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         self._batch_size: int = batch_size
+        self._state: Lock = Lock()
+        self._active_requests: int = 0
+        self._idle: Future[None] | None = None
         self._request: ProviderRequest | None = request
         self._request_with_headers: ProviderRequestWithHeaders | None = (
             request_with_headers
@@ -104,7 +111,8 @@ class OpenAICompatibleEmbeddingProvider:
                     and self._dimension < DEFAULT_LOCAL_EMBEDDING_DIMENSION
                 ):
                     payload["dimensions"] = self._dimension
-                response = await self._post(payload)
+                async with self._request_slot(interactive=prefix == QUERY_PREFIX):
+                    response = await self._post(payload)
                 vectors.extend(
                     self._parse_embeddings(response, expected_count=len(batch))
                 )
@@ -121,6 +129,43 @@ class OpenAICompatibleEmbeddingProvider:
             raise ProviderUnavailableError(
                 f"OpenAI-compatible embedding provider is unavailable: {exc}"
             ) from exc
+
+    @asynccontextmanager
+    async def _request_slot(self, *, interactive: bool) -> AsyncGenerator[None]:
+        """Admit queries immediately. Start each document request only when idle."""
+
+        # Ingestion and search use different event loops. Hold the thread lock
+        # only for bookkeeping. Each waiter wraps the shared signal on its loop.
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+                while True:
+                    with self._state:
+                        idle = self._idle
+                        if idle is None or interactive:
+                            if idle is None:
+                                self._idle = Future()
+                            self._active_requests += 1
+                            break
+
+                    # Cancellation of one waiter must not cancel the signal.
+                    await asyncio.shield(asyncio.wrap_future(idle))
+        except TimeoutError as exc:
+            # Local contention says nothing about the health of the endpoint.
+            raise ProviderUnavailableError(
+                "timed out waiting for document embedding capacity"
+            ) from exc
+
+        try:
+            yield
+        finally:
+            with self._state:
+                self._active_requests -= 1
+                completed = self._idle if self._active_requests == 0 else None
+                if completed is not None:
+                    self._idle = None
+
+            if completed is not None:
+                completed.set_result(None)
 
     def _bounded_batches(self, inputs: Sequence[str]) -> list[list[str]]:
         """Group inputs without exceeding item or provider character limits."""

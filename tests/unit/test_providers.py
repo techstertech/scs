@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import Future
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
@@ -152,6 +154,124 @@ async def test_openai_compatible_provider_batches_by_items_and_characters() -> N
         sum(len(item) for item in batch) <= MAX_EMBEDDING_REQUEST_CHARACTERS
         for batch in requested_batches
     )
+
+
+@pytest.mark.asyncio
+async def test_query_in_another_loop_holds_the_next_document_request() -> None:
+    loop = asyncio.get_running_loop()
+    first_finished = asyncio.Event()
+    query_started = asyncio.Event()
+    release_query: Future[None] = Future()
+    calls: list[str] = []
+
+    async def request(payload: dict[str, object]) -> object:
+        (text,) = cast(list[str], payload["input"])
+        calls.append(text)
+        if text == "search_document: first":
+            await query_started.wait()
+            first_finished.set()
+        elif text == "search_query: interactive":
+            loop.call_soon_threadsafe(query_started.set)
+            async with asyncio.timeout(5):
+                await asyncio.shield(asyncio.wrap_future(release_query))
+        return {"data": [{"index": 0, "embedding": [1.0]}]}
+
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="http://127.0.0.1:10000/v1",
+        model_name="test-embedding",
+        dimension=1,
+        batch_size=1,
+        request=request,
+    )
+
+    def query_from_thread() -> list[float]:
+        return asyncio.run(provider.embed_query("interactive"))
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        documents = tasks.create_task(
+            provider.embed_documents(["first", "second"]), eager_start=True
+        )
+        query = tasks.create_task(asyncio.to_thread(query_from_thread))
+        try:
+            await first_finished.wait()
+            assert calls == ["search_document: first", "search_query: interactive"]
+        finally:
+            release_query.set_result(None)
+
+    assert calls[-1] == "search_document: second"
+    assert documents.result() == [[1.0], [1.0]]
+    assert query.result() == [1.0]
+
+
+@pytest.mark.asyncio
+async def test_document_wait_timeout_and_query_cancellation_release_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    async def request(payload: dict[str, object]) -> object:
+        (text,) = cast(list[str], payload["input"])
+        calls.append(text)
+        if text == "search_query: active":
+            await asyncio.Event().wait()
+        return {"data": [{"index": 0, "embedding": [1.0]}]}
+
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="http://127.0.0.1:10000/v1",
+        model_name="test-embedding",
+        dimension=1,
+        request=request,
+    )
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        query = tasks.create_task(provider.embed_query("active"), eager_start=True)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr("scs.providers.openai_compatible.REQUEST_TIMEOUT_SECONDS", 0)
+                with pytest.raises(ProviderUnavailableError, match="capacity"):
+                    await provider.embed_documents(["expired"])
+            assert provider.metadata.available
+            queued = tasks.create_task(provider.embed_documents(["queued"]), eager_start=True)
+            assert calls == ["search_query: active"]
+        finally:
+            query.cancel()
+
+    assert queued.result() == [[1.0]]
+    assert calls == ["search_query: active", "search_document: queued"]
+
+
+@pytest.mark.asyncio
+async def test_failed_document_releases_the_next_request() -> None:
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def request(payload: dict[str, object]) -> object:
+        (text,) = cast(list[str], payload["input"])
+        calls.append(text)
+        if text == "search_document: failing":
+            await release.wait()
+            raise OSError("offline")
+        return {"data": [{"index": 0, "embedding": [1.0]}]}
+
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="http://127.0.0.1:10000/v1",
+        model_name="test-embedding",
+        dimension=1,
+        request=request,
+    )
+
+    async def failed_document() -> None:
+        with pytest.raises(ProviderUnavailableError, match="offline"):
+            await provider.embed_documents(["failing"])
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(failed_document(), eager_start=True)
+        queued = tasks.create_task(provider.embed_documents(["next"]), eager_start=True)
+        assert calls == ["search_document: failing"]
+        release.set()
+
+    assert queued.result() == [[1.0]]
+    assert provider.metadata.available
 
 
 @pytest.mark.asyncio

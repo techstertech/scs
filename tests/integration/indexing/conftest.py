@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -264,7 +265,7 @@ class FakeGraph:
         return len(rel_paths)
 
     def acknowledge_ingested_files_batch_sync(
-        self, files: list[dict[str, object]]
+        self, records: list[dict[str, object]]
     ) -> None:
         self._fail("hash")
         committed = [
@@ -274,7 +275,7 @@ class FakeGraph:
                 str(file["content_hash"]),
                 str(file.get("language", "unknown")),
             )
-            for file in files
+            for file in records
         ]
         for repo_path, rel_path, content_hash, language in committed:
             self.hashes.setdefault(repo_path, {})[rel_path] = content_hash
@@ -296,7 +297,7 @@ class FakeEmbeddings:
 
         return ProviderMetadata("fake", "deterministic", 2)
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         self.document_inputs.extend(texts)
         return [[float(len(text)), 1.0] for text in texts]
 

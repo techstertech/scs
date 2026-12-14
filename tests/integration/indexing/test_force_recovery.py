@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,7 @@ class RetryEmbeddings(FakeEmbeddings):
         self.calls: int = 0
         self.fail_on_call: int | None = None
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         self.calls += 1
         if self.calls == self.fail_on_call:
             raise ProviderUnavailableError("injected provider outage")

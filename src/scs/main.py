@@ -13,6 +13,7 @@ from typing import cast
 from scs import __version__
 from scs.config import SCSSettings
 from scs.graph.native import NativeGraph
+from scs.indexing.document_cache import DocumentCache
 from scs.indexing.jobs import IngestionJob, IngestionJobStore, job_to_dict
 from scs.indexing.parser.native import NativeParser
 from scs.indexing.pipeline import IngestionPipeline, IngestionProgress
@@ -228,6 +229,7 @@ class SCSDaemon:
                 await self._decision_provider.start()
             jobs = await asyncio.to_thread(IngestionJobStore, paths.jobs_database)
             parser = NativeParser()
+            documents = DocumentCache()
             loop = asyncio.get_running_loop()
 
             def graph_for_job(job: IngestionJob) -> NativeGraph:
@@ -277,10 +279,14 @@ class SCSDaemon:
                         self._local_runtime,
                         progress=model_progress,
                     )
+                graph = graph_for_job(job)
+                assert job.store_id is not None and job.store_generation is not None
+                if job.mode == "force_full":
+                    documents.discard(job.store_id)
                 return IngestionPipeline(
-                    graph=graph_for_job(job),
+                    graph=graph,
                     parser=parser,
-                    embeddings=job_embeddings,
+                    embeddings=documents.bind(job_embeddings, job.store_id, job.store_generation),
                     progress=report,
                     policy=IngestionPolicy(
                         text_fallback=self.settings.index_text_fallback,
@@ -300,6 +306,7 @@ class SCSDaemon:
                 # The unscoped compatibility graph must not retain an open
                 # handle after the registry evicts the job-bound graph.
                 self._graph = None
+                documents.discard(job.store_id)
                 return stores.delete_repository(
                     job.repo_path,
                     store_id=job.store_id,
